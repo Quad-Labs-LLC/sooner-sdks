@@ -79,11 +79,14 @@ async fn errors_retain_status_code_and_retry_after_without_retrying() {
         r#"{"name":"rate_limit_exceeded","message":"Slow down"}"#,
     );
     let error = client(&origin)
+        .with_max_retries(0)
         .emails()
         .cancel("email_1")
         .await
         .unwrap_err();
     assert_eq!(error.status, Some(429));
+    assert_eq!(error.name(), "rate_limit_exceeded");
+    assert!(error.retryable);
     assert_eq!(error.code, "rate_limit_exceeded");
     assert_eq!(error.retry_after.as_deref(), Some("7"));
     assert!(request
@@ -191,7 +194,8 @@ async fn timeouts_are_reported_with_uncertain_write_guidance() {
     let client = Sooner::with_options("sn_test", &origin, Duration::from_millis(20)).unwrap();
     let error = client.emails().cancel("email_1").await.unwrap_err();
     assert_eq!(error.code, "request_timeout");
-    assert!(error.message.contains("original idempotency key"));
+    assert!(error.message.contains("No idempotency key was sent"));
+    assert_eq!(error.idempotency_key, None);
     server.join().unwrap();
 }
 
@@ -246,6 +250,7 @@ async fn disconnect_after_write_is_not_retried() {
         .await
         .unwrap_err();
     assert_eq!(error.code, "network_error");
-    assert!(error.message.contains("original idempotency key"));
+    assert!(error.message.contains("No idempotency key was sent"));
+    assert_eq!(error.idempotency_key, None);
     server.join().unwrap();
 }

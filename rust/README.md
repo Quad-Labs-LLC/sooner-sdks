@@ -2,17 +2,11 @@
 
 Typed asynchronous client for the Sooner email API. Requires Rust 1.88 or newer and an async runtime such as Tokio. The SDK uses HTTPS with Rustls and has no native TLS dependency.
 
-Install from crates.io:
-
-```sh
-cargo add sooner-email@0.1.0
-```
-
-Add an async runtime to your application:
+Use version 0.2.0 or newer for the updated JSON parser. Reuse one client across requests to share its connection pool. Retries reuse the encoded payload and idempotency key.
 
 ```toml
 [dependencies]
-sooner-email = "0.1.0"
+sooner-email = "0.2.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -53,7 +47,7 @@ sooner.emails().cancel("email_id").await?;
 # }
 ```
 
-Errors expose `status`, `code`, `message`, and the raw `retry_after` header. Network errors use `network_error`; deadlines use `request_timeout`. A timeout or lost connection can happen after the server accepted a send. Retry using the same idempotency key and payload to preserve request ownership. The client sends each request once. It rejects redirects and does not forward the bearer token to their destinations.
+Errors expose `status`, `code` (also `name()`), `message`, `request_id` (set when the API returned a request ID header), `retryable`, `idempotency_key` (the key the call sent, including a generated one, or `None`), and the raw `retry_after` header. Network errors use `network_error`; deadlines use `request_timeout`. A timeout or lost connection can happen after the server accepted a send. To retry it yourself, send the same payload with the error's `idempotency_key`. Network errors, 429 and 5xx responses are retried twice by default (`with_max_retries`) with exponential backoff and full jitter, honoring `Retry-After` up to 10 seconds. A longer `Retry-After` is not waited out: the error comes back at once with `retryable` true and `retry_after` set. `with_total_timeout` (default 60 seconds) caps the time one call spends across retries. Sends and batches retry with your idempotency key or one generated per call, so a retry cannot send twice; cancel and reschedule retry only after a 429 or in-progress 409. `sooner_email::webhooks::verify(payload, headers, secret)` checks Svix-compatible signatures and returns a typed `WebhookEvent`. The client rejects redirects and does not forward the bearer token to their destinations.
 
 `Sooner::with_options(api_key, base_url, timeout)` configures a private API endpoint or staging. The base URL must be an HTTPS origin, or an HTTP loopback origin for local tests, without credentials, path, query or fragment. Requests have a 30-second default deadline and responses are bounded to 2 MiB. Dropping the request future cancels local waiting; server acceptance may still have occurred.
 

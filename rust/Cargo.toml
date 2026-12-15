@@ -1,6 +1,6 @@
 [package]
 name = "sooner-email"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Typed async Rust SDK for the Sooner email API"
@@ -13,9 +13,14 @@ categories = ["api-bindings", "email"]
 include = ["src/**", "tests/**", "README.md", "LICENSE", "Cargo.toml"]
 
 [dependencies]
-reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+# Already in the dependency tree through reqwest and rustls; declared for
+# retry backoff (tokio timers), webhook HMAC and secret decoding.
+tokio = { version = "=1.54.2", default-features = false, features = ["time"] }
+ring = { version = "=0.17.14", default-features = false }
+base64 = "=0.23.1"
 
 [dev-dependencies]
-tokio = { version = "=1.54.1", features = ["macros", "rt", "time"] }
+tokio = { version = "=1.54.2", features = ["macros", "rt", "time"] }

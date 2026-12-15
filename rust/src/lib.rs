@@ -1,22 +1,68 @@
 //! Typed asynchronous client for Sooner's email API.
-//! Requests run once. Reuse the same idempotency key after an uncertain send.
+//!
+//! Network errors, 429 and 5xx responses are retried with exponential backoff
+//! and full jitter, honoring `Retry-After` up to 10 seconds; a longer one is
+//! returned at once, still retryable. One call spends at most the total timeout
+//! (default 60 seconds) across retries. Sends and batches are retried only
+//! with an idempotency key, which is generated when you pass `None`. Cancel and
+//! reschedule are retried only when the API refused them before doing any work
+//! (429 or 409). Use [`webhooks::verify`] to check signed webhook requests.
 
 use reqwest::{header, Method, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{collections::HashMap, fmt, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    time::{Duration, Instant},
+};
+
+pub mod webhooks;
+pub use webhooks::{
+    ContactEventData, DomainEventData, EmailEventData, ReceivedAttachment, ReceivedEmailData,
+    WebhookEvent, Webhooks,
+};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.sooner.dev";
+/// SDK version, sent in the User-Agent header.
+pub const VERSION: &str = "0.2.0";
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Retries after the first attempt.
+pub const DEFAULT_MAX_RETRIES: u32 = 2;
+const DEFAULT_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(500);
+const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
+/// Default budget for one call across retries.
+pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A longer Retry-After is returned to the caller instead of waited out. The
+/// error stays `retryable` and keeps `retry_after`.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
+/// The one error type of the SDK.
 #[derive(Debug)]
 pub struct SoonerError {
     /// HTTP status, or None when no response was received.
     pub status: Option<u16>,
-    /// API error name or a transport/configuration error code.
+    /// API error name (Resend-compatible) or a transport/configuration error code.
     pub code: String,
     pub message: String,
     /// Raw Retry-After value, which can be seconds or an HTTP date.
     pub retry_after: Option<String>,
+    /// Request ID from the response headers, when the API sent one.
+    pub request_id: Option<String>,
+    /// True when sending the same request again, with the same idempotency key, may succeed.
+    pub retryable: bool,
+    /// The idempotency key the call sent (yours, or the one the SDK generated),
+    /// or None when none was sent. Retry an uncertain send with it and the same payload.
+    pub idempotency_key: Option<String>,
+}
+impl SoonerError {
+    /// The API's Resend-compatible error name; same as `code`.
+    pub fn name(&self) -> &str {
+        &self.code
+    }
+    /// HTTP status, or None when no response was received.
+    pub fn status_code(&self) -> Option<u16> {
+        self.status
+    }
 }
 impl fmt::Display for SoonerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -30,23 +76,82 @@ fn local_error(code: &str, message: &str) -> SoonerError {
         code: code.into(),
         message: message.into(),
         retry_after: None,
+        request_id: None,
+        retryable: false,
+        idempotency_key: None,
     }
 }
-fn transport_error(error: reqwest::Error) -> SoonerError {
-    if error.is_timeout() {
-        local_error("request_timeout", "Request timed out. A write outcome may be unknown. Reuse the original idempotency key.")
+fn transport_error(error: reqwest::Error, idempotency_key: Option<&str>) -> SoonerError {
+    let guidance = if idempotency_key.is_some() {
+        "A write may have been accepted. Retry with the same payload and the error's idempotency_key."
     } else {
-        local_error(
-            "network_error",
-            "Request failed. A write outcome may be unknown. Reuse the original idempotency key.",
-        )
+        "A write may have been accepted. No idempotency key was sent, so check the outcome before retrying."
+    };
+    let mut error = if error.is_timeout() {
+        local_error("request_timeout", &format!("Request timed out. {guidance}"))
+    } else {
+        local_error("network_error", &format!("Request failed. {guidance}"))
+    };
+    error.retryable = true;
+    error
+}
+fn transient_status(status: u16, name: &str) -> bool {
+    match status {
+        429 => name != "daily_quota_exceeded" && name != "monthly_quota_exceeded",
+        409 => name == "concurrent_idempotent_requests",
+        408 => true,
+        status => status >= 500,
     }
+}
+
+/// Parse a Retry-After header given in delta seconds. HTTP dates are not
+/// parsed and fall back to exponential backoff.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    let mut parts = value.splitn(2, '.');
+    let whole = parts.next()?;
+    let fraction = parts.next();
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || fraction.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| *seconds < 1e9)
+        .map(Duration::from_secs_f64)
+}
+
+fn random_u64() -> u64 {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; 8];
+    if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+        return 0;
+    }
+    u64::from_le_bytes(bytes)
+}
+
+fn generated_idempotency_key() -> Option<String> {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; 16];
+    ring::rand::SystemRandom::new().fill(&mut bytes).ok()?;
+    Some(format!(
+        "sooner-sdk-{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ))
 }
 
 #[derive(Clone)]
 pub struct Sooner {
     client: reqwest::Client,
     base_url: Url,
+    timeout: Duration,
+    total_timeout: Duration,
+    max_retries: u32,
+    initial_retry_delay: Duration,
+    max_retry_delay: Duration,
 }
 impl Sooner {
     pub fn new(api_key: impl AsRef<str>) -> Result<Self, SoonerError> {
@@ -108,19 +213,69 @@ impl Sooner {
         );
         let client = reqwest::Client::builder()
             .default_headers(headers)
-            .user_agent("sooner-rust/0.1.0")
+            .user_agent(format!("sooner-rust/{VERSION}"))
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
-            .map_err(transport_error)?;
+            .map_err(|error| transport_error(error, None))?;
         Ok(Self {
             client,
             base_url: base,
+            timeout,
+            total_timeout: DEFAULT_TOTAL_TIMEOUT,
+            max_retries: DEFAULT_MAX_RETRIES,
+            initial_retry_delay: DEFAULT_INITIAL_RETRY_DELAY,
+            max_retry_delay: DEFAULT_MAX_RETRY_DELAY,
         })
+    }
+    /// Retries after the first attempt (default 2). `0` disables retries.
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries.min(10);
+        self
+    }
+    /// Budget for one call across retries (default 60 seconds). No retry starts
+    /// once it would end past this budget, and retried attempts are cut short to
+    /// fit it. The first attempt always gets the full per-attempt timeout. A zero
+    /// value keeps the default.
+    pub fn with_total_timeout(mut self, total_timeout: Duration) -> Self {
+        if !total_timeout.is_zero() {
+            self.total_timeout = total_timeout;
+        }
+        self
+    }
+    /// Backoff bounds: the first ceiling (default 500ms) doubles up to `max` (default 8s), with full jitter.
+    pub fn with_retry_delays(mut self, initial: Duration, max: Duration) -> Self {
+        self.initial_retry_delay = initial;
+        self.max_retry_delay = max;
+        self
     }
     pub fn emails(&self) -> Emails<'_> {
         Emails { client: self }
+    }
+    /// Webhook signature verification. Needs no network access.
+    pub fn webhooks(&self) -> Webhooks {
+        Webhooks
+    }
+
+    fn send_key(&self, key: Option<&str>) -> Option<String> {
+        match key {
+            Some(key) => Some(key.to_owned()),
+            None if self.max_retries > 0 => generated_idempotency_key(),
+            None => None,
+        }
+    }
+
+    fn backoff(&self, retry: u32) -> Duration {
+        let ceiling = self
+            .initial_retry_delay
+            .saturating_mul(2u32.saturating_pow(retry))
+            .min(self.max_retry_delay);
+        let nanos = ceiling.as_nanos().min(u64::MAX as u128) as u64;
+        if nanos == 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_nanos(random_u64() % nanos)
     }
 
     async fn request<T: DeserializeOwned>(
@@ -130,6 +285,8 @@ impl Sooner {
         body: Option<serde_json::Value>,
         idempotency_key: Option<&str>,
     ) -> Result<T, SoonerError> {
+        // Without a key, a POST or PATCH that may have reached the API is never repeated.
+        let replay_safe = method == Method::GET || idempotency_key.is_some();
         let url = self
             .base_url
             .join(path)
@@ -151,71 +308,136 @@ impl Sooner {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let mut response = request.send().await.map_err(transport_error)?;
+        // Buffered JSON bodies are shared by reference across attempts. Keep the
+        // canonical JSON ordering, including maps, for idempotency replays.
+        let started = Instant::now();
+        let mut attempt = 0;
+        loop {
+            let timeout = if attempt == 0 {
+                self.timeout
+            } else {
+                self.timeout
+                    .min(self.total_timeout.saturating_sub(started.elapsed()))
+            };
+            let next = request
+                .try_clone()
+                .ok_or_else(|| local_error("invalid_payload", "Request body is not replayable."))?;
+            let mut error = match self.attempt(next.timeout(timeout), idempotency_key).await {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            error.idempotency_key = idempotency_key.map(str::to_owned);
+            if attempt >= self.max_retries || !error.retryable {
+                return Err(error);
+            }
+            let refused = matches!(error.status, Some(409 | 429));
+            if !replay_safe && !refused {
+                return Err(error);
+            }
+            let retry_after = error.retry_after.as_deref().and_then(parse_retry_after);
+            if retry_after.is_some_and(|delay| delay > MAX_RETRY_AFTER) {
+                return Err(error);
+            }
+            let delay = retry_after.unwrap_or_else(|| self.backoff(attempt));
+            // Leave room for the retry itself; otherwise hand the last error back now.
+            if delay >= self.total_timeout.saturating_sub(started.elapsed()) {
+                return Err(error);
+            }
+            tokio::time::sleep(delay).await;
+            if started.elapsed() >= self.total_timeout {
+                return Err(error);
+            }
+            attempt += 1;
+        }
+    }
+
+    async fn attempt<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        idempotency_key: Option<&str>,
+    ) -> Result<T, SoonerError> {
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| transport_error(error, idempotency_key))?;
         let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let header_value = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let retry_after = header_value("retry-after");
+        let request_id = header_value("x-request-id").or_else(|| header_value("request-id"));
+        let failure = |code: &str, message: &str, retryable: bool| SoonerError {
+            status: Some(status.as_u16()),
+            code: code.into(),
+            message: message.into(),
+            retry_after: retry_after.clone(),
+            request_id: request_id.clone(),
+            retryable,
+            idempotency_key: idempotency_key.map(str::to_owned),
+        };
+        let too_large_retryable = !status.is_success() && transient_status(status.as_u16(), "");
         if status.is_redirection() {
-            return Err(SoonerError {
-                status: Some(status.as_u16()),
-                code: "unexpected_redirect".into(),
-                message: "The API returned a redirect. The request was not forwarded.".into(),
-                retry_after,
-            });
+            return Err(failure(
+                "unexpected_redirect",
+                "The API returned a redirect. The request was not forwarded.",
+                false,
+            ));
         }
         if response
             .content_length()
             .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
         {
-            return Err(SoonerError {
-                status: Some(status.as_u16()),
-                code: "response_too_large".into(),
-                message: "The API response exceeded the SDK response limit.".into(),
-                retry_after,
-            });
+            return Err(failure(
+                "response_too_large",
+                "The API response exceeded the SDK response limit.",
+                too_large_retryable,
+            ));
         }
-        let mut bytes = Vec::new();
+        // A peer can overstate Content-Length. Bound eager allocation separately.
+        let mut bytes =
+            Vec::with_capacity(response.content_length().unwrap_or(0).min(64 * 1024) as usize);
         while let Some(chunk) = response.chunk().await.map_err(|cause| {
-            let mut error = transport_error(cause);
+            let mut error = transport_error(cause, idempotency_key);
             error.status = Some(status.as_u16());
             error.retry_after = retry_after.clone();
+            error.request_id = request_id.clone();
             error
         })? {
             if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(SoonerError {
-                    status: Some(status.as_u16()),
-                    code: "response_too_large".into(),
-                    message: "The API response exceeded the SDK response limit.".into(),
-                    retry_after,
-                });
+                return Err(failure(
+                    "response_too_large",
+                    "The API response exceeded the SDK response limit.",
+                    too_large_retryable,
+                ));
             }
             bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
             let data = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
-            return Err(SoonerError {
-                status: Some(status.as_u16()),
-                code: data
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("api_error")
-                    .into(),
-                message: data
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Sooner rejected the request.")
-                    .into(),
-                retry_after,
-            });
+            let name = data
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("api_error");
+            let message = data
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Sooner rejected the request.");
+            return Err(failure(
+                name,
+                message,
+                transient_status(status.as_u16(), name),
+            ));
         }
-        serde_json::from_slice(&bytes).map_err(|_| SoonerError {
-            status: Some(status.as_u16()),
-            code: "invalid_response".into(),
-            message: "Sooner returned an invalid JSON response.".into(),
-            retry_after,
+        serde_json::from_slice(&bytes).map_err(|_| {
+            failure(
+                "invalid_response",
+                "Sooner returned an invalid JSON response.",
+                false,
+            )
         })
     }
 }
@@ -364,17 +586,19 @@ fn payload<T: Serialize>(data: &T) -> Result<serde_json::Value, SoonerError> {
         .map_err(|_| local_error("invalid_payload", "Could not serialize request payload."))
 }
 impl Emails<'_> {
+    /// Send one email. With retries on and no key, a key is generated so retries cannot duplicate it.
     pub async fn send(
         &self,
         email: &SendEmail,
         idempotency_key: Option<&str>,
     ) -> Result<EmailId, SoonerError> {
+        let key = self.client.send_key(idempotency_key);
         self.client
             .request(
                 Method::POST,
                 "emails",
                 Some(payload(email)?),
-                idempotency_key,
+                key.as_deref(),
             )
             .await
     }
@@ -383,12 +607,13 @@ impl Emails<'_> {
         emails: &[SendEmail],
         idempotency_key: Option<&str>,
     ) -> Result<BatchResult, SoonerError> {
+        let key = self.client.send_key(idempotency_key);
         self.client
             .request(
                 Method::POST,
                 "emails/batch",
                 Some(payload(&emails)?),
-                idempotency_key,
+                key.as_deref(),
             )
             .await
     }
