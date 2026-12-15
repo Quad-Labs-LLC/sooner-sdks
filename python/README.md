@@ -2,8 +2,10 @@
 
 First-party Python client for sending, listing, retrieving, rescheduling, and canceling Sooner emails. Requires Python 3.11 or newer and has no runtime dependencies.
 
+To test the 0.2.0 preview, install from this directory in a virtual environment.
+
 ```sh
-python -m pip install sooner-email==0.2.0
+python -m pip install .
 ```
 
 ```python

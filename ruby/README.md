@@ -1,11 +1,12 @@
 # Sooner Ruby SDK
 
-Ruby 3.1 or later. Uses standard and bundled `net/http`, `json`, `uri`, `ipaddr` and `timeout`. Verified locally with Ruby 4.0.
+Ruby 3.1 or later. Uses standard and bundled `net/http`, `json`, `uri`, `ipaddr` and `timeout`. Verified locally with Ruby 3.4.5.
 
-Install from RubyGems:
+To test the 0.2.0 preview from this directory, run
 
 ```sh
-gem install sooner-email --version 0.2.0
+gem build sooner-email.gemspec
+gem install --local sooner-email-0.2.0.gem
 ```
 
 ```ruby
