@@ -20,11 +20,15 @@ export type EmailAttachment = {
   content_id?: string;
 } & ({ content: string | readonly number[]; path?: never } | { path: string; content?: never });
 
-type EmailContent =
-  | { template: EmailTemplate; from?: string; subject?: string; html?: string; text?: string }
-  | ({ from: string; subject: string; template?: never } & (
+type EmailContent = {
+  /** Omit only when the template or project provides a default sender. */
+  from?: string;
+} & (
+  | { template: EmailTemplate; subject?: string; html?: string; text?: string }
+  | ({ subject: string; template?: never } & (
       { html: string; text?: string } | { text: string; html?: string }
-    ));
+    ))
+);
 
 export type SendEmail = EmailContent & {
   to: AddressList;
@@ -147,10 +151,15 @@ function hasEmailObject(value: unknown): boolean {
   return hasEmailId(value) && responseObject(value)?.object === "email";
 }
 
+// Most API responses arrive in one chunk. A non-streaming decode is synchronous
+// and resets the decoder, so concurrent requests can share this instance.
+const singleChunkDecoder = new TextDecoder();
+
 async function readJsonObject(response: Response): Promise<Record<string, unknown> | null> {
   const reader = response.body?.getReader();
   if (!reader) return null;
-  const decoder = new TextDecoder();
+  let first: Uint8Array | undefined;
+  let decoder: TextDecoder | undefined;
   let bytes = 0;
   let body = "";
   try {
@@ -162,10 +171,19 @@ async function readJsonObject(response: Response): Promise<Record<string, unknow
         void reader.cancel().catch(() => {});
         return null;
       }
+      if (!first) {
+        first = value;
+        continue;
+      }
+      if (!decoder) {
+        decoder = new TextDecoder();
+        body = decoder.decode(first, { stream: true });
+      }
       body += decoder.decode(value, { stream: true });
     }
+    if (!first) return null;
     try {
-      return responseObject(JSON.parse(body + decoder.decode()));
+      return responseObject(JSON.parse(decoder ? body + decoder.decode() : singleChunkDecoder.decode(first)));
     } catch {
       return null;
     }
@@ -231,9 +249,16 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-// Runtimes without RequestInit.cache support (older Cloudflare Workers compatibility
-// dates) reject the option while building the request, before anything is sent.
-let cacheOptionSupported = true;
+// Probe RequestInit.cache locally so a runtime that rejects it can still send
+// its very first write with retries disabled.
+function supportsCacheOption(origin: string): boolean {
+  try {
+    new Request(origin, { cache: "no-store" });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** Server-side client. Keep project API keys out of browser bundles. */
 export class Sooner {
@@ -242,6 +267,7 @@ export class Sooner {
   readonly #timeoutMs: number;
   readonly #totalTimeoutMs: number;
   readonly #fetch: typeof globalThis.fetch;
+  #cacheOptionSupported?: boolean;
   readonly #maxRetries: number;
   readonly #initialRetryDelayMs: number;
   readonly #maxRetryDelayMs: number;
@@ -289,10 +315,12 @@ export class Sooner {
     send: async (payload: SendEmail, options?: SendOptions): Promise<EmailId> =>
       this.#request<EmailId>("POST", "/emails", hasEmailId, this.#withIdempotency(options), payload),
 
-    sendBatch: async (payload: readonly BatchEmail[], options?: SendOptions): Promise<{ data: EmailId[] }> =>
-      this.#request<{ data: EmailId[] }>("POST", "/emails/batch", (data) =>
-        Array.isArray(data.data) && data.data.length === payload.length && data.data.every(hasEmailId),
-      this.#withIdempotency(options), payload),
+    sendBatch: async (payload: readonly BatchEmail[], options?: SendOptions): Promise<{ data: EmailId[] }> => {
+      const count = payload.length;
+      return this.#request<{ data: EmailId[] }>("POST", "/emails/batch", (data) =>
+        Array.isArray(data.data) && data.data.length === count && data.data.every(hasEmailId),
+      this.#withIdempotency(options), payload);
+    },
 
     list: async (options: ListOptions = {}): Promise<EmailPage> => {
       const query = new URLSearchParams();
@@ -337,15 +365,24 @@ export class Sooner {
     payload?: unknown,
   ): Promise<T> {
     const maxRetries = this.#retries(options);
+    // Keep the same key, cancellation signal and serialized bytes even when the
+    // caller reuses its options object or mutates a batch while awaiting I/O.
+    const { signal, idempotencyKey } = options;
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== "string" || !idempotencyKey.trim())) {
+      throw new TypeError("Expected a non-empty idempotency key.");
+    }
+    if (signal?.aborted) {
+      throw new SoonerTransportError("The Sooner request was canceled.", "aborted", { idempotencyKey: idempotencyKey ?? null });
+    }
     const body = payload === undefined ? undefined : JSON.stringify(payload);
     // Without a key, a POST or PATCH that may have reached the API is never repeated.
-    const replaySafe = method === "GET" || options.idempotencyKey !== undefined;
+    const replaySafe = method === "GET" || idempotencyKey !== undefined;
     const deadlineAt = Date.now() + this.#totalTimeoutMs;
     for (let attempt = 0; ; attempt++) {
       let error: SoonerError;
       try {
         const timeoutMs = attempt === 0 ? this.#timeoutMs : Math.max(1, Math.min(this.#timeoutMs, deadlineAt - Date.now()));
-        return await this.#attempt<T>(method, path, validate, options, body, timeoutMs);
+        return await this.#attempt<T>(method, path, validate, signal, idempotencyKey ?? null, body, timeoutMs);
       } catch (caught) {
         error = caught as SoonerError;
       }
@@ -363,12 +400,14 @@ export class Sooner {
       // Leave room for the retry itself; otherwise hand the last error back now.
       if (Date.now() + delay >= deadlineAt) throw error;
       try {
-        await sleep(delay, options.signal);
+        await sleep(delay, signal);
       } catch {
         throw new SoonerTransportError("The Sooner request was canceled.", "aborted", {
-          idempotencyKey: options.idempotencyKey ?? null,
+          idempotencyKey: idempotencyKey ?? null,
         });
       }
+      // A suspended event loop can resume long after the scheduled wakeup.
+      if (Date.now() >= deadlineAt) throw error;
     }
   }
 
@@ -376,7 +415,8 @@ export class Sooner {
     method: Method,
     path: string,
     validate: (data: Record<string, unknown>) => boolean,
-    options: SendOptions,
+    callerSignal: AbortSignal | undefined,
+    idempotencyKey: string | null,
     body: string | undefined,
     timeoutMs: number,
   ): Promise<T> {
@@ -385,26 +425,30 @@ export class Sooner {
       authorization: `Bearer ${this.#apiKey}`,
     });
     if (body !== undefined) headers.set("content-type", "application/json");
-    if (options.idempotencyKey !== undefined) headers.set("idempotency-key", options.idempotencyKey);
+    if (idempotencyKey !== null) headers.set("idempotency-key", idempotencyKey);
 
-    const idempotencyKey = options.idempotencyKey ?? null;
-    const deadline = AbortSignal.timeout(timeoutMs);
-    const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+    const deadline = new AbortController();
+    const signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
+    const timer = setTimeout(() => deadline.abort(), timeoutMs);
     try {
       const init: RequestInit = { method, headers, body, signal, redirect: "error" };
       let response: Response;
-      if (cacheOptionSupported) {
+      if (this.#cacheOptionSupported ??= supportsCacheOption(this.#origin)) {
         try {
           response = await this.#fetch(this.#origin + path, { ...init, cache: "no-store" });
         } catch (error) {
           if (!(error instanceof TypeError && /\bcache\b/i.test(error.message))) throw error;
-          cacheOptionSupported = false;
+          this.#cacheOptionSupported = false;
+          // A fetch error can follow a committed write. Only #request may
+          // retry writes, under its idempotency, deadline and retry checks.
+          if (method !== "GET") throw error;
           response = await this.#fetch(this.#origin + path, init);
         }
       } else {
         response = await this.#fetch(this.#origin + path, init);
       }
       const data = await readJsonObject(response);
+      if (response.ok && data && validate(data)) return data as T;
       const redact = (value: string) => value.replaceAll(this.#apiKey, "[redacted]");
       const requestId = response.headers.get("x-request-id") ?? response.headers.get("request-id");
 
@@ -423,20 +467,19 @@ export class Sooner {
           },
         );
       }
-      if (!data || !validate(data)) {
-        throw new SoonerTransportError("Sooner returned an invalid or oversized response.", "invalid_response", {
-          statusCode: response.status,
-          requestId: requestId === null ? null : redact(requestId),
-          idempotencyKey,
-        });
-      }
-      return data as T;
+      throw new SoonerTransportError("Sooner returned an invalid or oversized response.", "invalid_response", {
+        statusCode: response.status,
+        requestId: requestId === null ? null : redact(requestId),
+        idempotencyKey,
+      });
     } catch (error) {
       if (error instanceof SoonerError) throw error;
       const extra = { idempotencyKey };
-      if (options.signal?.aborted) throw new SoonerTransportError("The Sooner request was canceled.", "aborted", extra);
-      if (deadline.aborted) throw new SoonerTransportError("The Sooner request timed out.", "timeout", extra);
+      if (callerSignal?.aborted) throw new SoonerTransportError("The Sooner request was canceled.", "aborted", extra);
+      if (deadline.signal.aborted) throw new SoonerTransportError("The Sooner request timed out.", "timeout", extra);
       throw new SoonerTransportError("Could not complete the request to Sooner.", "network_error", extra);
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

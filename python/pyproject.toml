@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sooner-email"
-version = "0.1.0"
+version = "0.2.0"
 description = "The first-party Python client for the Sooner email API"
 readme = "README.md"
 license = "MIT"

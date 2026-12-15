@@ -116,7 +116,7 @@ func TestErrorsAndRedirectCredentialFence(t *testing.T) {
 				w.Write([]byte(`{"name":"rate_limit_exceeded","message":"Slow down"}`))
 			}))
 			defer source.Close()
-			client, _ := New(testKey, Options{BaseURL: source.URL})
+			client, _ := New(testKey, Options{BaseURL: source.URL, MaxRetries: -1})
 			_, err := client.Emails.Get(context.Background(), "email1")
 			var apiError *APIError
 			if !errors.As(err, &apiError) || apiError.StatusCode != code || apiError.RetryAfter != "12" {
@@ -155,7 +155,7 @@ func TestDeadlineAndMalformedResponse(t *testing.T) {
 		w.Write([]byte("invalid json"))
 	}))
 	defer server.Close()
-	client, _ := New(testKey, Options{BaseURL: server.URL, Timeout: 20 * time.Millisecond})
+	client, _ := New(testKey, Options{BaseURL: server.URL, Timeout: 20 * time.Millisecond, MaxRetries: -1})
 	if _, err := client.Emails.Get(context.Background(), "broken"); err == nil {
 		t.Fatal("accepted malformed response")
 	}
@@ -175,7 +175,7 @@ func TestTransportErrorRedactsCredentials(t *testing.T) {
 	httpClient := &http.Client{Transport: failingTransport(func(request *http.Request) (*http.Response, error) {
 		return nil, errors.New("transport diagnostic: " + request.Header.Get("Authorization"))
 	})}
-	client, err := New(testKey, Options{HTTPClient: httpClient})
+	client, err := New(testKey, Options{HTTPClient: httpClient, MaxRetries: -1})
 	if err != nil {
 		t.Fatal(err)
 	}

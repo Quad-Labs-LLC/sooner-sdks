@@ -76,12 +76,17 @@ class TestClient < Minitest::Test
 
   def test_api_errors_and_no_retries
     server(status: 429, response: '{"name":"rate_limit_exceeded","message":"Slow down"}', headers: {"Retry-After" => "12"}) do |origin, requests|
-      client = SoonerEmail::Client.new(KEY, base_url: origin)
+      client = SoonerEmail::Client.new(KEY, base_url: origin, max_retries: 0)
       error = assert_raises(SoonerEmail::APIError) { client.emails.get("email1") }
       assert_equal 429, error.status
       assert_equal "rate_limit_exceeded", error.code
       assert_equal "Slow down", error.message
       assert_equal "12", error.retry_after
+      assert_equal "rate_limit_exceeded", error.name
+      assert_equal 429, error.status_code
+      assert error.retryable?
+      assert_kind_of SoonerEmail::Error, error
+      assert_equal({name: "rate_limit_exceeded", message: "Slow down", statusCode: 429}, error.to_h)
       assert_equal 1, requests.length
     end
   end
@@ -100,7 +105,7 @@ class TestClient < Minitest::Test
 
   def test_timeout_and_invalid_json
     server(delay: 0.2) do |origin, requests|
-      client = SoonerEmail::Client.new(KEY, base_url: origin, timeout: 0.03)
+      client = SoonerEmail::Client.new(KEY, base_url: origin, timeout: 0.03, max_retries: 0)
       error = assert_raises(SoonerEmail::TransportError) { client.emails.get("email1") }
       assert_equal "timeout_error", error.code
       assert_nil error.cause

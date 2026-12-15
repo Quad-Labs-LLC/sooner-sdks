@@ -31,6 +31,8 @@ class Response:
 class ClientTests(unittest.TestCase):
     def setUp(self):
         self.client = Sooner(KEY)
+        self.sleeps = []
+        self.client._sleep = self.sleeps.append
 
     def test_send_preserves_payload_and_idempotency(self):
         with patch.object(self.client._opener, "open", return_value=Response(b'{"id":"email_1"}')) as opening:
@@ -63,9 +65,14 @@ class ClientTests(unittest.TestCase):
         headers = Message()
         headers["Retry-After"] = "12"
         error = HTTPError("https://api.sooner.dev/emails", 429, "rate limit", headers, io.BytesIO(b'{"name":"rate_limit_exceeded","message":"Wait"}'))
-        with patch.object(self.client._opener, "open", side_effect=error), self.assertRaises(SoonerApiError) as caught:
-            self.client.emails.send({"to": "b@example.test"})
+        client = Sooner(KEY, max_retries=0)
+        with patch.object(client._opener, "open", side_effect=error) as opening, self.assertRaises(SoonerApiError) as caught:
+            client.emails.send({"to": "b@example.test"})
         self.assertEqual((caught.exception.status, caught.exception.code, caught.exception.retry_after), (429, "rate_limit_exceeded", "12"))
+        self.assertEqual((caught.exception.name, caught.exception.status_code, caught.exception.retryable), ("rate_limit_exceeded", 429, True))
+        self.assertEqual(caught.exception.to_dict(), {"name": "rate_limit_exceeded", "message": "Wait", "statusCode": 429})
+        self.assertIsNone(opening.call_args.args[0].get_header("Idempotency-key"))
+        self.assertEqual(opening.call_count, 1)
 
     def test_redirects_are_not_followed(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -96,7 +103,8 @@ class ClientTests(unittest.TestCase):
             server.server_close()
             thread.join()
 
-    def test_transport_failure_never_retries(self):
+    def test_transport_failure_is_not_retried_when_retries_are_off(self):
+        self.client = Sooner(KEY, max_retries=0)
         for failure, code in [
             (socket.timeout(), "timeout"),
             (URLError(socket.timeout()), "timeout"),

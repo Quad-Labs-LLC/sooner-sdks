@@ -48,6 +48,32 @@ test("uses the public API contract for send, batch, reads, reschedule and cancel
   ]);
 });
 
+test("leaves omitted senders to the server and preserves the missing-default error", async () => {
+  const payload = { to: "reader@example.com", subject: "Welcome", text: "Hello" };
+  const reason = "`from` and `subject` are required unless the template sets them.";
+  const requests = [];
+  let configured = true;
+  const client = new Sooner(apiKey, {
+    fetch: async (url, options) => {
+      requests.push(JSON.parse(options.body));
+      const batch = new URL(url).pathname === "/emails/batch";
+      if (!configured) return Response.json({
+        name: "validation_error", message: (batch ? "`0.from`: " : "`from`: ") + reason,
+      }, { status: 422 });
+      const row = { id: emailId };
+      return Response.json(batch ? { data: [row] } : row);
+    },
+  });
+  assert.equal((await client.emails.send(payload)).id, emailId);
+  assert.deepEqual(await client.emails.sendBatch([payload]), { data: [{ id: emailId }] });
+  configured = false;
+  const validationError = prefix => error => error instanceof SoonerApiError && error.status === 422 &&
+    error.name === "validation_error" && error.message === prefix + reason && !error.retryable;
+  await assert.rejects(client.emails.send(payload), validationError("`from`: "));
+  await assert.rejects(client.emails.sendBatch([payload]), validationError("`0.from`: "));
+  assert.deepEqual(requests, [payload, [payload], payload, [payload]]);
+});
+
 test("reports a quota error with Retry-After and does not retry when retries are off", async () => {
   let calls = 0;
   const client = new Sooner(apiKey, {

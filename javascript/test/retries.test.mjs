@@ -91,7 +91,7 @@ test("stops after maxRetries and reports the last error as retryable", async () 
 });
 
 test("never replays a cancel or reschedule after an uncertain outcome, but retries a refused one", async () => {
-  for (const failure of [status(500, { name: "internal_server_error", message: "Boom" }), new TypeError("fetch failed")]) {
+  for (const failure of [status(500, { name: "internal_server_error", message: "Boom" }), new TypeError("fetch failed"), new TypeError("could not cache response")]) {
     const { calls, fetch } = scripted([failure, ok({ id: emailId, object: "email" })]);
     await assert.rejects(new Sooner(apiKey, { fetch, ...fast }).emails.cancel(emailId));
     assert.equal(calls.length, 1);
@@ -122,7 +122,56 @@ test("an abort during backoff stops retrying", async () => {
   assert.equal(calls.length, 1);
 });
 
-test("falls back when the runtime rejects RequestInit.cache", async () => {
+test("a cache error after a write cannot replay a single or batch send with retries off", async () => {
+  for (const batch of [false, true]) {
+    const { calls, fetch } = scripted([
+      new TypeError("could not cache response"),
+      ok(batch ? { data: [{ id: emailId }] } : { id: emailId }),
+    ]);
+    const client = new Sooner(apiKey, { fetch, maxRetries: 0 });
+    const send = batch ? client.emails.sendBatch([message]) : client.emails.send(message);
+    await assert.rejects(send, { code: "network_error", idempotencyKey: null });
+    assert.deepEqual(calls, [{ method: "POST", path: batch ? "/emails/batch" : "/emails", key: null }]);
+  }
+});
+
+test("cache errors consume the normal send retry budget and preserve the original key and payload", async () => {
+  const attempts = [];
+  const client = new Sooner(apiKey, {
+    ...fast, maxRetries: 1,
+    fetch: async (_url, options) => {
+      attempts.push({ key: options.headers.get("idempotency-key"), body: options.body });
+      throw new TypeError("could not cache response");
+    },
+  });
+  await assert.rejects(client.emails.send(message), { code: "network_error" });
+  assert.equal(attempts.length, 2);
+  assert.match(attempts[0].key, /^sooner-sdk-/);
+  assert.deepEqual(attempts[1], attempts[0]);
+});
+
+test("detects unsupported RequestInit.cache before the first write without sending a probe", async t => {
+  const NativeRequest = globalThis.Request;
+  t.after(() => { globalThis.Request = NativeRequest; });
+  globalThis.Request = class extends NativeRequest {
+    constructor(url, init) {
+      if (init?.cache) throw new TypeError("cache is not supported");
+      super(url, init);
+    }
+  };
+  const seen = [];
+  const client = new Sooner(apiKey, {
+    maxRetries: 0,
+    fetch: async (_url, options) => {
+      seen.push([options.method, options.cache]);
+      return Response.json({ id: emailId });
+    },
+  });
+  await client.emails.send(message);
+  assert.deepEqual(seen, [["POST", undefined]]);
+});
+
+test("GET falls back when the runtime rejects RequestInit.cache", async () => {
   const seen = [];
   const client = new Sooner(apiKey, {
     fetch: async (_url, options) => {
@@ -196,4 +245,55 @@ test("invalid per-call options reject the promise instead of throwing", async ()
   await assert.rejects(pending, RangeError);
   await assert.rejects(client.emails.sendBatch([message], { maxRetries: 11 }), RangeError);
   await assert.rejects(client.emails.list({ maxRetries: 1.5 }), RangeError);
+});
+
+test("a pending batch keeps its original count, signal, key and bytes", async () => {
+  const options = { idempotencyKey: "batch-one" };
+  const batch = [message];
+  const attempts = [];
+  const client = new Sooner(apiKey, {
+    ...fast,
+    fetch: async (_url, init) => {
+      attempts.push([init.headers.get("idempotency-key"), init.body]);
+      if (attempts.length === 1) {
+        batch.length = 0;
+        options.idempotencyKey = "batch-two";
+        options.signal = AbortSignal.abort();
+        throw new TypeError("response lost");
+      }
+      return Response.json({ data: [{ id: emailId }] });
+    },
+  });
+  await client.emails.sendBatch(batch, options);
+  assert.deepEqual(attempts, Array(2).fill(["batch-one", JSON.stringify([message])]));
+});
+
+test("rejects blank keys and pre-aborted requests before encoding or submitting", async () => {
+  let calls = 0;
+  const client = new Sooner(apiKey, { fetch: async () => { calls++; return Response.json({ id: emailId }); } });
+  const payload = { toJSON() { throw new Error("unexpected serialization"); } };
+  await assert.rejects(client.emails.send(payload, { signal: AbortSignal.abort() }), { code: "aborted" });
+  await assert.rejects(client.emails.send(payload, { idempotencyKey: "   " }), /non-empty idempotency/);
+  assert.equal(calls, 0);
+});
+
+test("concurrent one-chunk and streamed responses decode split UTF-8 independently", async () => {
+  const client = new Sooner(apiKey, { fetch: async (url) => {
+    const id = url.split("/").at(-1);
+    const json = JSON.stringify({ object: "email", id, subject: "📬" + id });
+    if (id === "small") return new Response(json);
+    const bytes = new TextEncoder().encode(json);
+    const split = bytes.indexOf(0xf0) + 1;
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes.slice(0, split));
+        controller.enqueue(bytes.slice(split, split + 1));
+        controller.enqueue(bytes.slice(split + 1));
+        controller.close();
+      },
+    }));
+  } });
+  const ids = ["stream1", "small", "stream2"];
+  const results = await Promise.all(ids.map(id => client.emails.get(id)));
+  assert.deepEqual(results.map(r => r.subject), ids.map(id => "📬" + id));
 });

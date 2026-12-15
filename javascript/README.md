@@ -19,6 +19,8 @@ const { id } = await sooner.emails.send({
 }, { idempotencyKey: "order-1042-confirmation" });
 ```
 
+If you configured a default sender in **Settings → Sending**, you can omit `from` in single sends and batch entries. An explicit sender takes precedence over the template and project defaults. When none supplies a sender, the API returns `validation_error`.
+
 The client also supports `emails.sendBatch`, `emails.list`, `emails.get`, `emails.reschedule`, and `emails.cancel`. Listing, retrieval, rescheduling, and cancellation require a full-access key.
 
 Use `sooner.inApp.publish` to send a notification to a user in your app and `sooner.inApp.createSession` to issue a short-lived feed token. Import `mountNotificationBell` or `createInAppFeed` from `sooner-email/in-app` in the browser. See the [in-app notification quickstart](https://sooner.dev/docs/in-app/quickstart).
