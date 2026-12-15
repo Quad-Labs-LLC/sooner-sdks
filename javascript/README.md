@@ -3,7 +3,7 @@
 Use the Sooner email API from Node.js 22 or later. Create an API key in the Sooner dashboard and keep it on your server.
 
 ```sh
-pnpm add sooner-email@0.2.0
+pnpm add sooner-email@0.2.1
 ```
 
 ```ts

@@ -2,10 +2,10 @@
 
 Typed email sending and lifecycle operations for Go 1.22 and later. Uses the Go standard library.
 
-This checkout previews 0.2.0. To test the source from this directory, run
+Install the versioned module.
 
 ```sh
-go test ./...
+go get github.com/Quad-Labs-LLC/sooner-sdks/go@v0.2.0
 ```
 
 ```go

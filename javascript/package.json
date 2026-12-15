@@ -1,6 +1,6 @@
 {
   "name": "sooner-email",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Official JavaScript and TypeScript client for the Sooner email API",
   "type": "module",
   "license": "MIT",
